@@ -19,10 +19,8 @@ if workspace:FindFirstChild("SensorProximidadeChao") then
 end
 
 local CAM_BIND_NAME = "TravaGrauCameraLock"
-local REGUA_BIND_NAME = "TravaGrauReguaRender"
 pcall(function()
 	RunService:UnbindFromRenderStep(CAM_BIND_NAME)
-	RunService:UnbindFromRenderStep(REGUA_BIND_NAME)
 end)
 
 local painelAberto = false
@@ -55,16 +53,31 @@ local estadosColisaoPlayers = {}
 local mostrarDinheiro = false
 local ultimoValorDinheiro = nil
 
--- Régua / sensor de proximidade no chão (inicia DESATIVADO, controlado pelo botão no painel)
-local sensorProximidadeAtivo = false
-local DISTANCIA_MAXIMA_SENSOR = 14.0
+-- Sensor visual no chão quando muito perto de parede ou carro (~50 cm / 1.2 studs)
+local sensorProximidadeAtivo = true
+local DISTANCIA_MAXIMA_SENSOR = 1.2
 
--- Filtros da régua: quando nenhum está ativo, mede TUDO
-local filtrosRegua = {
-	carrosMapa = false,
-	calcamento = false,
-	pessoas = false,
+-- Opções novas separadas (Perfis, Física, Filtros Sensor, Câmera/Visual)
+local PERFIS_GRAU = {
+	Rua  = { angulo = 36, fovBoost = 6,  distMult = 1.00 },
+	RL   = { angulo = 48, fovBoost = 10, distMult = 0.85 },
+	Fuga = { angulo = 32, fovBoost = 12, distMult = 1.45 },
 }
+local perfilAtivo = "Rua"
+local pontoEquilibrioAtivo = true
+local corteSuaveAtivo = true
+local garupaEstavelAtivo = true
+
+local filtroCarrosAtivo = false
+local filtroGuiasAtivo = false
+local filtroPessoasAtivo = false
+local bordaAlertaAtiva = true
+local distanciaDinamicaAtiva = true
+
+local fovGrauAtivo = true
+local antiTremorAtivo = true
+local fovOriginal = (workspace.CurrentCamera and workspace.CurrentCamera.FieldOfView) or 70
+local ultimoCFrameCamera = nil
 
 -- Slider de giro / quebrão (0.0 = bem travado/pesado | 1.0 = bem ligeiro/rápido)
 local sensibilidadeGiro = 0.55
@@ -306,6 +319,7 @@ local function desativarCameraTravada()
 	local cam = workspace.CurrentCamera
 	if cam then
 		cam.CameraType = Enum.CameraType.Custom
+		cam.FieldOfView = fovOriginal
 		local char = player.Character
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
 		if hum then
@@ -369,173 +383,111 @@ local function desserializarUDim2(dados, padrao)
 	)
 end
 
--- Classificação do alvo para os filtros (CARROS DO MAPA, CALÇAMENTO / GUIA, PESSOAS)
-local function classificarAlvoProximidade(hitInst)
-	if not hitInst then
-		return "OUTRO", "OBSTÁCULO"
-	end
-
-	local model = hitInst:FindFirstAncestorOfClass("Model")
-	if model then
-		if Players:GetPlayerFromCharacter(model) or model:FindFirstChildOfClass("Humanoid") then
-			return "PESSOA", "PESSOA"
-		end
-		if model:FindFirstChildOfClass("VehicleSeat") or model:FindFirstChildOfClass("Seat") then
-			return "CARRO_MAPA", "CARRO"
-		end
-	end
-
-	local textoBusca = string.lower(hitInst.Name .. " " .. (model and model.Name or ""))
-	if string.find(textoBusca, "car", 1, true)
-		or string.find(textoBusca, "carro", 1, true)
-		or string.find(textoBusca, "veic", 1, true)
-		or string.find(textoBusca, "auto", 1, true)
-		or string.find(textoBusca, "van", 1, true)
-		or string.find(textoBusca, "bus", 1, true)
-		or string.find(textoBusca, "onibus", 1, true)
-		or string.find(textoBusca, "truck", 1, true)
-		or string.find(textoBusca, "caminhao", 1, true)
-		or string.find(textoBusca, "moto", 1, true)
-	then
-		return "CARRO_MAPA", "CARRO"
-	end
-
-	if string.find(textoBusca, "calcad", 1, true)
-		or string.find(textoBusca, "sidewalk", 1, true)
-		or string.find(textoBusca, "curb", 1, true)
-		or string.find(textoBusca, "guia", 1, true)
-		or string.find(textoBusca, "passeio", 1, true)
-		or string.find(textoBusca, "meio", 1, true)
-		or string.find(textoBusca, "muro", 1, true)
-		or string.find(textoBusca, "wall", 1, true)
-		or string.find(textoBusca, "cerca", 1, true)
-		or string.find(textoBusca, "fence", 1, true)
-		or string.find(textoBusca, "borda", 1, true)
-		or string.find(textoBusca, "edge", 1, true)
-	then
-		return "CALCAMENTO", "GUIA/CALÇADA"
-	end
-
-	return "OUTRO", "ESTRUTURA"
-end
-
-local function alvoPassaNosFiltros(categoria)
-	local temAlgumFiltro = filtrosRegua.carrosMapa or filtrosRegua.calcamento or filtrosRegua.pessoas
-	if not temAlgumFiltro then
-		-- Nenhum selecionado = mede TUDO
-		return true
-	end
-
-	if categoria == "CARRO_MAPA" and filtrosRegua.carrosMapa then
-		return true
-	end
-	if categoria == "CALCAMENTO" and filtrosRegua.calcamento then
-		return true
-	end
-	if categoria == "PESSOA" and filtrosRegua.pessoas then
-		return true
-	end
-
-	return false
-end
-
--- Régua / faixas no chão estilo câmera de ré do carro
+-- Sensor visual no chão (linha + distância apenas quando muito perto de parede ou veículo)
 local pastaSensor = Instance.new("Folder")
 pastaSensor.Name = "SensorProximidadeChao"
 pastaSensor.Parent = workspace
 
 local parteLinha = Instance.new("Part")
-parteLinha.Name = "LinhaReguaProximidade"
+parteLinha.Name = "LinhaProximidade"
 parteLinha.Anchored = true
 parteLinha.CanCollide = false
 parteLinha.CanTouch = false
 parteLinha.CanQuery = false
 parteLinha.Material = Enum.Material.Neon
-parteLinha.Color = Color3.fromRGB(255, 205, 45)
-parteLinha.Transparency = 1
-parteLinha.Size = Vector3.new(0.10, 0.05, 1)
+parteLinha.Color = Color3.fromRGB(255, 70, 70)
+parteLinha.Transparency = 0.15
+parteLinha.Size = Vector3.new(0.06, 0.04, 1)
 parteLinha.Parent = pastaSensor
 
-local faixasRegua = {}
-for i = 1, 4 do
-	local faixa = Instance.new("Part")
-	faixa.Name = "FaixaRegua_" .. i
-	faixa.Anchored = true
-	faixa.CanCollide = false
-	faixa.CanTouch = false
-	faixa.CanQuery = false
-	faixa.Material = Enum.Material.Neon
-	faixa.Color = Color3.fromRGB(255, 205, 45)
-	faixa.Transparency = 1
-	faixa.Size = Vector3.new(1.1, 0.04, 0.14)
-	faixa.Parent = pastaSensor
-	table.insert(faixasRegua, faixa)
-end
-
 local parteAlvoChao = Instance.new("Part")
-parteAlvoChao.Name = "PontoObstaculoChao"
+parteAlvoChao.Name = "PontoAlvoChao"
 parteAlvoChao.Anchored = true
 parteAlvoChao.CanCollide = false
 parteAlvoChao.CanTouch = false
 parteAlvoChao.CanQuery = false
 parteAlvoChao.Shape = Enum.PartType.Cylinder
 parteAlvoChao.Material = Enum.Material.Neon
-parteAlvoChao.Color = Color3.fromRGB(255, 65, 65)
-parteAlvoChao.Transparency = 1
-parteAlvoChao.Size = Vector3.new(0.05, 0.75, 0.75)
+parteAlvoChao.Color = Color3.fromRGB(255, 85, 85)
+parteAlvoChao.Transparency = 0.25
+parteAlvoChao.Size = Vector3.new(0.04, 0.45, 0.45)
 parteAlvoChao.Parent = pastaSensor
 
 local billboardDist = Instance.new("BillboardGui")
-billboardDist.Name = "RotuloDistanciaRegua"
-billboardDist.Size = UDim2.new(0, 155, 0, 32)
-billboardDist.StudsOffset = Vector3.new(0, 0.65, 0)
+billboardDist.Name = "RotuloDistanciaChao"
+billboardDist.Size = UDim2.new(0, 110, 0, 28)
+billboardDist.StudsOffset = Vector3.new(0, 0.35, 0)
 billboardDist.AlwaysOnTop = true
-billboardDist.Enabled = false
 billboardDist.Parent = parteAlvoChao
 
 local lblDistanciaChao = Instance.new("TextLabel")
 lblDistanciaChao.Size = UDim2.new(1, 0, 1, 0)
-lblDistanciaChao.BackgroundColor3 = Color3.fromRGB(18, 13, 28)
-lblDistanciaChao.BackgroundTransparency = 0.15
-lblDistanciaChao.TextColor3 = Color3.fromRGB(255, 225, 100)
+lblDistanciaChao.BackgroundColor3 = Color3.fromRGB(20, 14, 32)
+lblDistanciaChao.BackgroundTransparency = 0.2
+lblDistanciaChao.TextColor3 = Color3.fromRGB(255, 110, 110)
 lblDistanciaChao.Font = Enum.Font.GothamBlack
-lblDistanciaChao.TextSize = 12
-lblDistanciaChao.Text = "2.5m"
+lblDistanciaChao.TextSize = 11
+lblDistanciaChao.Text = "0.5m"
 lblDistanciaChao.Parent = billboardDist
 
 local lblDistCorner = Instance.new("UICorner")
-lblDistCorner.CornerRadius = UDim.new(0, 7)
+lblDistCorner.CornerRadius = UDim.new(0, 6)
 lblDistCorner.Parent = lblDistanciaChao
 
 local function esconderSensorChao()
 	parteLinha.Transparency = 1
 	parteAlvoChao.Transparency = 1
 	billboardDist.Enabled = false
-	for _, faixa in ipairs(faixasRegua) do
-		faixa.Transparency = 1
-	end
 end
 
 esconderSensorChao()
 
+local function classificarAlvoSensor(hitInst)
+	if not hitInst then return "PAREDE", false, false, false end
+	local model = hitInst:FindFirstAncestorOfClass("Model")
+	local hum = model and model:FindFirstChildOfClass("Humanoid")
+	local nome = string.lower((model and model.Name) or hitInst.Name)
+
+	local ehPessoa = hum ~= nil
+	local ehCarro = (model and (model:FindFirstChildOfClass("VehicleSeat") or model:FindFirstChildOfClass("Seat")) ~= nil)
+		or string.find(nome, "car", 1, true) ~= nil
+		or string.find(nome, "veic", 1, true) ~= nil
+		or string.find(nome, "moto", 1, true) ~= nil
+		or string.find(nome, "bus", 1, true) ~= nil
+		or string.find(nome, "truck", 1, true) ~= nil
+	local ehGuia = string.find(nome, "curb", 1, true) ~= nil
+		or string.find(nome, "guia", 1, true) ~= nil
+		or string.find(nome, "calc", 1, true) ~= nil
+		or string.find(nome, "sidewalk", 1, true) ~= nil
+		or string.find(nome, "passeio", 1, true) ~= nil
+
+	local tipo = ehPessoa and "PESSOA" or (ehCarro and "CARRO" or (ehGuia and "GUIA" or "PAREDE"))
+	return tipo, ehCarro, ehGuia, ehPessoa
+end
+
 local function atualizarSensorProximidadeChao()
 	if scriptEncerrado or not sensorProximidadeAtivo then
 		esconderSensorChao()
-		return
+		return false
 	end
 
 	local ancora = getAncoraPersonagem()
 	if not ancora then
 		esconderSensorChao()
-		return
+		return false
 	end
 
 	local seat = getAssentoMoto()
 	local origemBase = seat and seat.Position or ancora.Position
 
-	local velAtual = seat and seat.AssemblyLinearVelocity or ancora.AssemblyLinearVelocity
-	local velHoriz = Vector3.new(velAtual.X, 0, velAtual.Z)
-	local origemAntecipada = origemBase + (velHoriz * 0.35)
+	local raioEfetivo = DISTANCIA_MAXIMA_SENSOR
+	if distanciaDinamicaAtiva then
+		local perfil = PERFIS_GRAU[perfilAtivo] or PERFIS_GRAU.Rua
+		local velHoriz = Vector3.new(origemBase.X, 0, origemBase.Z)
+		local refVel = seat and seat.AssemblyLinearVelocity or ancora.AssemblyLinearVelocity
+		local velMag = Vector3.new(refVel.X, 0, refVel.Z).Magnitude
+		raioEfetivo = math.clamp((DISTANCIA_MAXIMA_SENSOR * perfil.distMult) + (velMag * 0.03), 0.9, 3.2)
+	end
 
 	local paramsChao = RaycastParams.new()
 	paramsChao.FilterType = Enum.RaycastFilterType.Exclude
@@ -548,87 +500,69 @@ local function atualizarSensorProximidadeChao()
 	end
 	paramsChao.FilterDescendantsInstances = ignorar
 
-	local hitChao = workspace:Raycast(origemAntecipada + Vector3.new(0, 2.5, 0), Vector3.new(0, -18, 0), paramsChao)
-	local alturaChao = hitChao and hitChao.Position.Y or (origemAntecipada.Y - 2.5)
-	local inicioLinha = Vector3.new(origemAntecipada.X, alturaChao + 0.08, origemAntecipada.Z)
+	local hitChao = workspace:Raycast(origemBase + Vector3.new(0, 1.5, 0), Vector3.new(0, -12, 0), paramsChao)
+	local alturaChao = hitChao and hitChao.Position.Y or (origemBase.Y - 2.5)
+	local inicioLinha = Vector3.new(origemBase.X, alturaChao + 0.08, origemBase.Z)
 
-	local yawFlat = getYawDirecao()
-	local refCFrame = CFrame.new(inicioLinha) * CFrame.Angles(0, yawFlat, 0)
+	local direcoes = {
+		Vector3.new(0, 0, -1),
+		Vector3.new(0, 0, 1),
+		Vector3.new(-1, 0, 0),
+		Vector3.new(1, 0, 0),
+		Vector3.new(-0.707, 0, -0.707),
+		Vector3.new(0.707, 0, -0.707),
+		Vector3.new(-0.707, 0, 0.707),
+		Vector3.new(0.707, 0, 0.707),
+	}
+
+	local refCFrame = seat and seat.CFrame or ancora.CFrame
 	local menorDist = math.huge
 	local pontoMaisProximo = nil
-	local rotuloAlvo = "OBSTÁCULO"
+	local tipoAlvo = "PAREDE"
+	local temFiltro = filtroCarrosAtivo or filtroGuiasAtivo or filtroPessoasAtivo
 
-	for angDeg = -180, 165, 10 do
-		local rad = math.rad(angDeg)
-		local dirLocal = Vector3.new(math.sin(rad), 0, -math.cos(rad))
-		local dirHoriz = refCFrame:VectorToWorldSpace(dirLocal)
+	for _, dirLocal in ipairs(direcoes) do
+		local dirMundo = refCFrame:VectorToWorldSpace(dirLocal)
+		local dirHoriz = Vector3.new(dirMundo.X, 0, dirMundo.Z)
 		if dirHoriz.Magnitude > 0.001 then
 			dirHoriz = dirHoriz.Unit
-			for alturaOffset = 0.25, 2.1, 0.6 do
-				local resultado = workspace:Raycast(
-					inicioLinha + Vector3.new(0, alturaOffset, 0),
-					dirHoriz * DISTANCIA_MAXIMA_SENSOR,
-					paramsChao
-				)
-				if resultado and resultado.Distance <= DISTANCIA_MAXIMA_SENSOR then
-					local categoria, nomeCurto = classificarAlvoProximidade(resultado.Instance)
-					if alvoPassaNosFiltros(categoria) then
-						if resultado.Distance < menorDist then
-							menorDist = resultado.Distance
-							pontoMaisProximo = Vector3.new(resultado.Position.X, alturaChao + 0.08, resultado.Position.Z)
-							rotuloAlvo = nomeCurto
-						end
-					end
+			local resultado = workspace:Raycast(inicioLinha + Vector3.new(0, 0.35, 0), dirHoriz * raioEfetivo, paramsChao)
+			if resultado and resultado.Distance <= raioEfetivo then
+				local tipo, ehCarro, ehGuia, ehPessoa = classificarAlvoSensor(resultado.Instance)
+				local passaFiltro = (not temFiltro)
+					or (filtroCarrosAtivo and ehCarro)
+					or (filtroGuiasAtivo and ehGuia)
+					or (filtroPessoasAtivo and ehPessoa)
+
+				if passaFiltro and resultado.Distance < menorDist then
+					menorDist = resultado.Distance
+					pontoMaisProximo = Vector3.new(resultado.Position.X, alturaChao + 0.08, resultado.Position.Z)
+					tipoAlvo = tipo
 				end
 			end
 		end
 	end
 
-	if pontoMaisProximo and menorDist <= DISTANCIA_MAXIMA_SENSOR then
+	if pontoMaisProximo and menorDist <= raioEfetivo then
 		local distVec = pontoMaisProximo - inicioLinha
-		local distMetros = math.max(distVec.Magnitude, 0.1)
+		local distMetros = math.max(distVec.Magnitude, 0.05)
 
-		local corFaixa
-		if distMetros <= 4.0 then
-			corFaixa = Color3.fromRGB(255, 55, 55)
-		elseif distMetros <= 8.5 then
-			corFaixa = Color3.fromRGB(255, 205, 45)
-		else
-			corFaixa = Color3.fromRGB(65, 235, 130)
-		end
-
-		parteLinha.Color = corFaixa
-		parteLinha.Transparency = 0.12
-		parteLinha.Size = Vector3.new(0.10, 0.05, distMetros)
+		parteLinha.Transparency = 0.1
+		parteLinha.Size = Vector3.new(0.06, 0.04, distMetros)
 		parteLinha.CFrame = CFrame.lookAt(inicioLinha + distVec * 0.5, pontoMaisProximo)
 
-		local dirAlvo = distVec.Unit
-		for i, faixa in ipairs(faixasRegua) do
-			local frac = i / (#faixasRegua + 1)
-			local posFaixa = inicioLinha + (distVec * frac)
-			local larguraFaixa = math.clamp(1.35 * (1 - frac * 0.35), 0.65, 1.35)
-			faixa.Color = corFaixa
-			faixa.Transparency = 0.15
-			faixa.Size = Vector3.new(larguraFaixa, 0.04, 0.14)
-			faixa.CFrame = CFrame.lookAt(posFaixa, posFaixa + dirAlvo)
-		end
-
-		parteAlvoChao.Color = corFaixa
-		parteAlvoChao.Transparency = 0.18
+		parteAlvoChao.Transparency = 0.2
 		parteAlvoChao.CFrame = CFrame.new(pontoMaisProximo) * CFrame.Angles(0, 0, math.rad(90))
 
 		billboardDist.Enabled = true
-		lblDistanciaChao.TextColor3 = corFaixa
-		lblDistanciaChao.Text = string.format("%s: %.1fm", rotuloAlvo, distMetros)
+		local cmAprox = math.floor(distMetros * 100 + 0.5)
+		lblDistanciaChao.Text = string.format("%s: %dcm", tipoAlvo, cmAprox)
+		return true
 	else
 		esconderSensorChao()
+		return false
 	end
 end
-
-RunService:BindToRenderStep(REGUA_BIND_NAME, Enum.RenderPriority.Camera.Value + 2, function()
-	if scriptEncerrado then return end
-	atualizarSensorProximidadeChao()
-end)
 
 -- Interface com DisplayOrder alto para ficar acima das interfaces da bike
 local gui = Instance.new("ScreenGui")
@@ -646,13 +580,8 @@ local function encerrarScriptCompletamente()
 	controleGrauAtivo = false
 	grauTravado = false
 	velocidadeTravada = false
-	sensorProximidadeAtivo = false
 	arrastandoSlider = false
 	desativarCameraTravada()
-
-	pcall(function()
-		RunService:UnbindFromRenderStep(REGUA_BIND_NAME)
-	end)
 
 	if pastaSensor and pastaSensor.Parent then
 		pastaSensor:Destroy()
@@ -710,11 +639,11 @@ bolinhaTexto.Font = Enum.Font.GothamBlack
 bolinhaTexto.TextSize = 19
 bolinhaTexto.Parent = bolinha
 
--- 2) Painel principal mais largo ao lado (organizado em 2 colunas)
+-- 2) Painel principal (com rolagem suave para manter tudo separado e organizado)
 local painel = Instance.new("Frame")
 painel.Name = "PainelPrincipal"
-painel.Size = UDim2.new(0, 396, 0, 336)
-painel.Position = UDim2.new(0.5, -198, 0.5, -168)
+painel.Size = UDim2.new(0, 264, 0, 468)
+painel.Position = UDim2.new(0.5, -132, 0.5, -234)
 painel.BackgroundColor3 = Color3.fromRGB(20, 14, 32)
 painel.BorderSizePixel = 0
 painel.ZIndex = 60
@@ -757,7 +686,7 @@ setaStroke.Parent = btnSetinhaLateral
 -- Painel lateral de Configurações Salvas
 local painelLateral = Instance.new("Frame")
 painelLateral.Name = "PainelConfigsLateral"
-painelLateral.Size = UDim2.new(0, 212, 0, 336)
+painelLateral.Size = UDim2.new(0, 212, 0, 468)
 painelLateral.Position = UDim2.new(1, 30, 0, 0)
 painelLateral.BackgroundColor3 = Color3.fromRGB(22, 15, 36)
 painelLateral.BorderSizePixel = 0
@@ -828,8 +757,8 @@ nomeStroke.Parent = inputNomeConfig
 
 local listaConfigs = Instance.new("ScrollingFrame")
 listaConfigs.Name = "ListaConfigs"
-listaConfigs.Size = UDim2.new(0.90, 0, 0, 174)
-listaConfigs.Position = UDim2.new(0.05, 0, 0, 88)
+listaConfigs.Size = UDim2.new(0.90, 0, 0, 300)
+listaConfigs.Position = UDim2.new(0.05, 0, 0, 89)
 listaConfigs.BackgroundColor3 = Color3.fromRGB(16, 11, 26)
 listaConfigs.BorderSizePixel = 0
 listaConfigs.ZIndex = 62
@@ -847,7 +776,7 @@ listaLayout.Parent = listaConfigs
 
 local btnAplicarConfig = Instance.new("TextButton")
 btnAplicarConfig.Size = UDim2.new(0.90, 0, 0, 24)
-btnAplicarConfig.Position = UDim2.new(0.05, 0, 0, 268)
+btnAplicarConfig.Position = UDim2.new(0.05, 0, 0, 396)
 btnAplicarConfig.BackgroundColor3 = Color3.fromRGB(35, 165, 90)
 btnAplicarConfig.ZIndex = 62
 btnAplicarConfig.Text = "APLICAR"
@@ -862,7 +791,7 @@ aplCorner.Parent = btnAplicarConfig
 
 local btnRenomearConfig = Instance.new("TextButton")
 btnRenomearConfig.Size = UDim2.new(0.435, 0, 0, 22)
-btnRenomearConfig.Position = UDim2.new(0.05, 0, 0, 298)
+btnRenomearConfig.Position = UDim2.new(0.05, 0, 0, 426)
 btnRenomearConfig.BackgroundColor3 = Color3.fromRGB(65, 42, 115)
 btnRenomearConfig.ZIndex = 62
 btnRenomearConfig.Text = "RENOMEAR"
@@ -877,7 +806,7 @@ renCorner.Parent = btnRenomearConfig
 
 local btnApagarConfig = Instance.new("TextButton")
 btnApagarConfig.Size = UDim2.new(0.435, 0, 0, 22)
-btnApagarConfig.Position = UDim2.new(0.515, 0, 0, 298)
+btnApagarConfig.Position = UDim2.new(0.515, 0, 0, 426)
 btnApagarConfig.BackgroundColor3 = Color3.fromRGB(165, 42, 65)
 btnApagarConfig.ZIndex = 62
 btnApagarConfig.Text = "APAGAR"
@@ -901,214 +830,124 @@ lblTitulo.Font = Enum.Font.GothamBlack
 lblTitulo.TextSize = 15
 lblTitulo.Parent = painel
 
--- Coluna esquerda (x = 12, largura = 180)
-local colEsquerdaX = 12
-local colLargura = 180
+-- Barra de perfis rápida (separada no topo)
+local barraPerfis = Instance.new("Frame")
+barraPerfis.Size = UDim2.new(0.90, 0, 0, 22)
+barraPerfis.Position = UDim2.new(0.05, 0, 0, 29)
+barraPerfis.BackgroundTransparency = 1
+barraPerfis.ZIndex = 62
+barraPerfis.Parent = painel
 
-local btnAtivarBotao = Instance.new("TextButton")
-btnAtivarBotao.Size = UDim2.new(0, colLargura, 0, 27)
-btnAtivarBotao.Position = UDim2.new(0, colEsquerdaX, 0, 32)
-btnAtivarBotao.BackgroundColor3 = Color3.fromRGB(115, 45, 235)
-btnAtivarBotao.ZIndex = 62
-btnAtivarBotao.Text = "ATIVAR BOTÃO: OFF"
-btnAtivarBotao.TextColor3 = Color3.fromRGB(255, 255, 255)
-btnAtivarBotao.Font = Enum.Font.GothamBold
-btnAtivarBotao.TextSize = 10
-btnAtivarBotao.Parent = painel
+local perfisLayout = Instance.new("UIListLayout")
+perfisLayout.FillDirection = Enum.FillDirection.Horizontal
+perfisLayout.Padding = UDim.new(0, 4)
+perfisLayout.Parent = barraPerfis
 
-local corner1 = Instance.new("UICorner")
-corner1.CornerRadius = UDim.new(0, 8)
-corner1.Parent = btnAtivarBotao
+local botoesPerfil = {}
+for _, nomePerfil in ipairs({ "Rua", "RL", "Fuga" }) do
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1 / 3, -3, 1, 0)
+	b.BackgroundColor3 = Color3.fromRGB(42, 30, 68)
+	b.ZIndex = 62
+	b.Text = nomePerfil
+	b.TextColor3 = Color3.fromRGB(255, 255, 255)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 10
+	b.Parent = barraPerfis
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+	botoesPerfil[nomePerfil] = b
+end
 
-local btnAtivarControle = Instance.new("TextButton")
-btnAtivarControle.Size = UDim2.new(0, colLargura, 0, 27)
-btnAtivarControle.Position = UDim2.new(0, colEsquerdaX, 0, 63)
-btnAtivarControle.BackgroundColor3 = Color3.fromRGB(105, 42, 215)
-btnAtivarControle.ZIndex = 62
-btnAtivarControle.Text = "BOTÃO CONTROLE: OFF"
-btnAtivarControle.TextColor3 = Color3.fromRGB(255, 255, 255)
-btnAtivarControle.Font = Enum.Font.GothamBold
-btnAtivarControle.TextSize = 10
-btnAtivarControle.Parent = painel
+-- Área rolável com seções separadas
+local scrollPainel = Instance.new("ScrollingFrame")
+scrollPainel.Size = UDim2.new(0.92, 0, 0, 372)
+scrollPainel.Position = UDim2.new(0.04, 0, 0, 56)
+scrollPainel.BackgroundTransparency = 1
+scrollPainel.BorderSizePixel = 0
+scrollPainel.ScrollBarThickness = 3
+scrollPainel.CanvasSize = UDim2.new(0, 0, 0, 0)
+scrollPainel.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scrollPainel.ZIndex = 61
+scrollPainel.Parent = painel
 
-local cornerCtrlToggle = Instance.new("UICorner")
-cornerCtrlToggle.CornerRadius = UDim.new(0, 8)
-cornerCtrlToggle.Parent = btnAtivarControle
+local scrollLayout = Instance.new("UIListLayout")
+scrollLayout.Padding = UDim.new(0, 4)
+scrollLayout.Parent = scrollPainel
 
-local btnAtivarRL = Instance.new("TextButton")
-btnAtivarRL.Size = UDim2.new(0, colLargura, 0, 27)
-btnAtivarRL.Position = UDim2.new(0, colEsquerdaX, 0, 94)
-btnAtivarRL.BackgroundColor3 = Color3.fromRGB(100, 40, 205)
-btnAtivarRL.ZIndex = 62
-btnAtivarRL.Text = "BOTÃO RL: OFF"
-btnAtivarRL.TextColor3 = Color3.fromRGB(255, 255, 255)
-btnAtivarRL.Font = Enum.Font.GothamBold
-btnAtivarRL.TextSize = 10
-btnAtivarRL.Parent = painel
+local function criarSecao(texto)
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -4, 0, 16)
+	lbl.BackgroundTransparency = 1
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.ZIndex = 62
+	lbl.Text = texto
+	lbl.TextColor3 = Color3.fromRGB(165, 235, 195)
+	lbl.Font = Enum.Font.GothamBlack
+	lbl.TextSize = 9
+	lbl.Parent = scrollPainel
+end
 
-local cornerRLToggle = Instance.new("UICorner")
-cornerRLToggle.CornerRadius = UDim.new(0, 8)
-cornerRLToggle.Parent = btnAtivarRL
+local function criarBotaoSecao(texto, cor)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, -4, 0, 26)
+	btn.BackgroundColor3 = cor or Color3.fromRGB(105, 42, 215)
+	btn.ZIndex = 62
+	btn.Text = texto
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 10
+	btn.Parent = scrollPainel
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+	return btn
+end
 
-local btnAtivarVelocidade = Instance.new("TextButton")
-btnAtivarVelocidade.Size = UDim2.new(0, colLargura, 0, 27)
-btnAtivarVelocidade.Position = UDim2.new(0, colEsquerdaX, 0, 125)
-btnAtivarVelocidade.BackgroundColor3 = Color3.fromRGB(95, 40, 195)
-btnAtivarVelocidade.ZIndex = 62
-btnAtivarVelocidade.Text = "BOTÃO VELOCIDADE: OFF"
-btnAtivarVelocidade.TextColor3 = Color3.fromRGB(255, 255, 255)
-btnAtivarVelocidade.Font = Enum.Font.GothamBold
-btnAtivarVelocidade.TextSize = 10
-btnAtivarVelocidade.Parent = painel
+criarSecao("BOTÕES & CONTROLES")
+local btnAtivarBotao = criarBotaoSecao("ATIVAR BOTÃO: OFF", Color3.fromRGB(115, 45, 235))
+local btnAtivarControle = criarBotaoSecao("BOTÃO CONTROLE: OFF", Color3.fromRGB(105, 42, 215))
+local btnAtivarRL = criarBotaoSecao("BOTÃO RL: OFF", Color3.fromRGB(100, 40, 205))
+local btnAtivarVelocidade = criarBotaoSecao("BOTÃO VELOCIDADE: OFF", Color3.fromRGB(95, 40, 195))
+local btnFixarBotao = criarBotaoSecao("FIXAR BOTÃO: NÃO", Color3.fromRGB(45, 34, 70))
 
-local cornerVelToggle = Instance.new("UICorner")
-cornerVelToggle.CornerRadius = UDim.new(0, 8)
-cornerVelToggle.Parent = btnAtivarVelocidade
+criarSecao("FÍSICA & GRAU")
+local btnPontoEquilibrio = criarBotaoSecao("PONTO EQUILÍBRIO: ON", Color3.fromRGB(35, 165, 90))
+local btnCorteSuave = criarBotaoSecao("CORTE SUAVE: ON", Color3.fromRGB(35, 165, 90))
+local btnGarupaEstavel = criarBotaoSecao("GARUPA ESTÁVEL: ON", Color3.fromRGB(35, 165, 90))
 
-local btnFixarBotao = Instance.new("TextButton")
-btnFixarBotao.Size = UDim2.new(0, colLargura, 0, 27)
-btnFixarBotao.Position = UDim2.new(0, colEsquerdaX, 0, 156)
-btnFixarBotao.BackgroundColor3 = Color3.fromRGB(45, 34, 70)
-btnFixarBotao.ZIndex = 62
-btnFixarBotao.Text = "FIXAR BOTÃO: NÃO"
-btnFixarBotao.TextColor3 = Color3.fromRGB(235, 230, 245)
-btnFixarBotao.Font = Enum.Font.GothamBold
-btnFixarBotao.TextSize = 10
-btnFixarBotao.Parent = painel
+criarSecao("SENSOR & FILTROS")
+local btnFiltroCarros = criarBotaoSecao("FILTRO CARROS: OFF", Color3.fromRGB(45, 34, 70))
+local btnFiltroGuias = criarBotaoSecao("FILTRO GUIAS: OFF", Color3.fromRGB(45, 34, 70))
+local btnFiltroPessoas = criarBotaoSecao("FILTRO PESSOAS: OFF", Color3.fromRGB(45, 34, 70))
+local btnBordaAlerta = criarBotaoSecao("BORDA ALERTA: ON", Color3.fromRGB(35, 165, 90))
+local btnDistanciaDinamica = criarBotaoSecao("DISTÂNCIA DINÂMICA: ON", Color3.fromRGB(35, 165, 90))
 
-local corner2 = Instance.new("UICorner")
-corner2.CornerRadius = UDim.new(0, 8)
-corner2.Parent = btnFixarBotao
+criarSecao("CÂMERA, VISUAL & EXTRA")
+local btnTravarCamera = criarBotaoSecao("TRAVAR CÂMERA: OFF", Color3.fromRGB(65, 35, 120))
+local btnFovGrau = criarBotaoSecao("FOV GRAU: ON", Color3.fromRGB(35, 165, 90))
+local btnAntiTremor = criarBotaoSecao("ANTI-TREMOR: ON", Color3.fromRGB(35, 165, 90))
+local btnFisicaPlayers = criarBotaoSecao("FÍSICA PLAYERS: ON", Color3.fromRGB(58, 38, 105))
+local btnMostrarDinheiro = criarBotaoSecao("MOSTRAR DINHEIRO: OFF", Color3.fromRGB(50, 42, 75))
 
-local btnTravarCamera = Instance.new("TextButton")
-btnTravarCamera.Size = UDim2.new(0, colLargura, 0, 27)
-btnTravarCamera.Position = UDim2.new(0, colEsquerdaX, 0, 187)
-btnTravarCamera.BackgroundColor3 = Color3.fromRGB(65, 35, 120)
-btnTravarCamera.ZIndex = 62
-btnTravarCamera.Text = "TRAVAR CÂMERA: OFF"
-btnTravarCamera.TextColor3 = Color3.fromRGB(255, 255, 255)
-btnTravarCamera.Font = Enum.Font.GothamBold
-btnTravarCamera.TextSize = 10
-btnTravarCamera.Parent = painel
-
-local cornerCam = Instance.new("UICorner")
-cornerCam.CornerRadius = UDim.new(0, 8)
-cornerCam.Parent = btnTravarCamera
-
-local btnFisicaPlayers = Instance.new("TextButton")
-btnFisicaPlayers.Size = UDim2.new(0, colLargura, 0, 27)
-btnFisicaPlayers.Position = UDim2.new(0, colEsquerdaX, 0, 218)
-btnFisicaPlayers.BackgroundColor3 = Color3.fromRGB(58, 38, 105)
-btnFisicaPlayers.ZIndex = 62
-btnFisicaPlayers.Text = "FÍSICA PLAYERS: ON"
-btnFisicaPlayers.TextColor3 = Color3.fromRGB(255, 255, 255)
-btnFisicaPlayers.Font = Enum.Font.GothamBold
-btnFisicaPlayers.TextSize = 10
-btnFisicaPlayers.Parent = painel
-
-local cornerPhys = Instance.new("UICorner")
-cornerPhys.CornerRadius = UDim.new(0, 8)
-cornerPhys.Parent = btnFisicaPlayers
-
-local btnMostrarDinheiro = Instance.new("TextButton")
-btnMostrarDinheiro.Size = UDim2.new(0, colLargura, 0, 27)
-btnMostrarDinheiro.Position = UDim2.new(0, colEsquerdaX, 0, 249)
-btnMostrarDinheiro.BackgroundColor3 = Color3.fromRGB(50, 42, 75)
-btnMostrarDinheiro.ZIndex = 62
-btnMostrarDinheiro.Text = "MOSTRAR DINHEIRO: OFF"
-btnMostrarDinheiro.TextColor3 = Color3.fromRGB(255, 255, 255)
-btnMostrarDinheiro.Font = Enum.Font.GothamBold
-btnMostrarDinheiro.TextSize = 10
-btnMostrarDinheiro.Parent = painel
-
-local cornerMoney = Instance.new("UICorner")
-cornerMoney.CornerRadius = UDim.new(0, 8)
-cornerMoney.Parent = btnMostrarDinheiro
-
--- Coluna direita ao lado (x = 204, largura = 180)
-local colDireitaX = 204
-
-local btnReguaSensor = Instance.new("TextButton")
-btnReguaSensor.Name = "BotaoReguaSensor"
-btnReguaSensor.Size = UDim2.new(0, colLargura, 0, 27)
-btnReguaSensor.Position = UDim2.new(0, colDireitaX, 0, 32)
-btnReguaSensor.BackgroundColor3 = Color3.fromRGB(70, 42, 130)
-btnReguaSensor.ZIndex = 62
-btnReguaSensor.Text = "RÉGUA / SENSOR: OFF"
-btnReguaSensor.TextColor3 = Color3.fromRGB(255, 255, 255)
-btnReguaSensor.Font = Enum.Font.GothamBold
-btnReguaSensor.TextSize = 10
-btnReguaSensor.Parent = painel
-
-local reguaCorner = Instance.new("UICorner")
-reguaCorner.CornerRadius = UDim.new(0, 8)
-reguaCorner.Parent = btnReguaSensor
-
--- 3 opções embaixo do botão Régua / Sensor
-local btnFiltroCarros = Instance.new("TextButton")
-btnFiltroCarros.Name = "FiltroCarrosMapa"
-btnFiltroCarros.Size = UDim2.new(0, colLargura, 0, 22)
-btnFiltroCarros.Position = UDim2.new(0, colDireitaX, 0, 63)
-btnFiltroCarros.BackgroundColor3 = Color3.fromRGB(36, 26, 62)
-btnFiltroCarros.ZIndex = 62
-btnFiltroCarros.Text = "CARROS DO MAPA: OFF"
-btnFiltroCarros.TextColor3 = Color3.fromRGB(220, 208, 250)
-btnFiltroCarros.Font = Enum.Font.GothamBold
-btnFiltroCarros.TextSize = 9
-btnFiltroCarros.Parent = painel
-
-local fCarCorner = Instance.new("UICorner")
-fCarCorner.CornerRadius = UDim.new(0, 6)
-fCarCorner.Parent = btnFiltroCarros
-
-local btnFiltroCalcamento = Instance.new("TextButton")
-btnFiltroCalcamento.Name = "FiltroCalcamento"
-btnFiltroCalcamento.Size = UDim2.new(0, colLargura, 0, 22)
-btnFiltroCalcamento.Position = UDim2.new(0, colDireitaX, 0, 88)
-btnFiltroCalcamento.BackgroundColor3 = Color3.fromRGB(36, 26, 62)
-btnFiltroCalcamento.ZIndex = 62
-btnFiltroCalcamento.Text = "CALÇAMENTO / GUIA: OFF"
-btnFiltroCalcamento.TextColor3 = Color3.fromRGB(220, 208, 250)
-btnFiltroCalcamento.Font = Enum.Font.GothamBold
-btnFiltroCalcamento.TextSize = 9
-btnFiltroCalcamento.Parent = painel
-
-local fCalCorner = Instance.new("UICorner")
-fCalCorner.CornerRadius = UDim.new(0, 6)
-fCalCorner.Parent = btnFiltroCalcamento
-
-local btnFiltroPessoas = Instance.new("TextButton")
-btnFiltroPessoas.Name = "FiltroPessoas"
-btnFiltroPessoas.Size = UDim2.new(0, colLargura, 0, 22)
-btnFiltroPessoas.Position = UDim2.new(0, colDireitaX, 0, 113)
-btnFiltroPessoas.BackgroundColor3 = Color3.fromRGB(36, 26, 62)
-btnFiltroPessoas.ZIndex = 62
-btnFiltroPessoas.Text = "PESSOAS: OFF"
-btnFiltroPessoas.TextColor3 = Color3.fromRGB(220, 208, 250)
-btnFiltroPessoas.Font = Enum.Font.GothamBold
-btnFiltroPessoas.TextSize = 9
-btnFiltroPessoas.Parent = painel
-
-local fPesCorner = Instance.new("UICorner")
-fPesCorner.CornerRadius = UDim.new(0, 6)
-fPesCorner.Parent = btnFiltroPessoas
+local linhaManual = Instance.new("Frame")
+linhaManual.Size = UDim2.new(1, -4, 0, 26)
+linhaManual.BackgroundTransparency = 1
+linhaManual.ZIndex = 62
+linhaManual.Parent = scrollPainel
 
 local lblGrauManual = Instance.new("TextLabel")
-lblGrauManual.Size = UDim2.new(0, 112, 0, 24)
-lblGrauManual.Position = UDim2.new(0, colDireitaX, 0, 143)
+lblGrauManual.Size = UDim2.new(0.62, 0, 1, 0)
 lblGrauManual.BackgroundTransparency = 1
 lblGrauManual.ZIndex = 62
 lblGrauManual.TextXAlignment = Enum.TextXAlignment.Left
-lblGrauManual.Text = "GRAU (AUTO):"
+lblGrauManual.Text = "GRAU MANUAL (AUTO):"
 lblGrauManual.TextColor3 = Color3.fromRGB(220, 205, 255)
 lblGrauManual.Font = Enum.Font.GothamBold
 lblGrauManual.TextSize = 10
-lblGrauManual.Parent = painel
+lblGrauManual.Parent = linhaManual
 
 local inputGrau = Instance.new("TextBox")
 inputGrau.Name = "InputGrauManual"
-inputGrau.Size = UDim2.new(0, 62, 0, 24)
-inputGrau.Position = UDim2.new(0, colDireitaX + 118, 0, 143)
+inputGrau.Size = UDim2.new(0.34, 0, 1, 0)
+inputGrau.Position = UDim2.new(0.66, 0, 0, 0)
 inputGrau.BackgroundColor3 = Color3.fromRGB(35, 25, 58)
 inputGrau.ZIndex = 62
 inputGrau.Text = ""
@@ -1116,56 +955,56 @@ inputGrau.PlaceholderText = "Ex: 48"
 inputGrau.PlaceholderColor3 = Color3.fromRGB(145, 130, 180)
 inputGrau.TextColor3 = Color3.fromRGB(255, 255, 255)
 inputGrau.Font = Enum.Font.GothamBlack
-inputGrau.TextSize = 11
+inputGrau.TextSize = 12
 inputGrau.ClearTextOnFocus = false
-inputGrau.Parent = painel
-
-local inputCorner = Instance.new("UICorner")
-inputCorner.CornerRadius = UDim.new(0, 6)
-inputCorner.Parent = inputGrau
+inputGrau.Parent = linhaManual
+Instance.new("UICorner", inputGrau).CornerRadius = UDim.new(0, 6)
 
 local inputStroke = Instance.new("UIStroke")
 inputStroke.Color = Color3.fromRGB(130, 75, 235)
 inputStroke.Thickness = 1.5
 inputStroke.Parent = inputGrau
 
+local boxSlider = Instance.new("Frame")
+boxSlider.Size = UDim2.new(1, -4, 0, 68)
+boxSlider.BackgroundTransparency = 1
+boxSlider.ZIndex = 62
+boxSlider.Parent = scrollPainel
+
 local lblSlider = Instance.new("TextLabel")
-lblSlider.Size = UDim2.new(0, colLargura, 0, 16)
-lblSlider.Position = UDim2.new(0, colDireitaX, 0, 174)
+lblSlider.Size = UDim2.new(1, 0, 0, 16)
+lblSlider.Position = UDim2.new(0, 0, 0, 2)
 lblSlider.BackgroundTransparency = 1
 lblSlider.ZIndex = 62
 lblSlider.TextXAlignment = Enum.TextXAlignment.Left
 lblSlider.Text = "GIRO / QUEBRÃO: 55%"
 lblSlider.TextColor3 = Color3.fromRGB(225, 210, 255)
 lblSlider.Font = Enum.Font.GothamBold
-lblSlider.TextSize = 10
-lblSlider.Parent = painel
+lblSlider.TextSize = 11
+lblSlider.Parent = boxSlider
 
 local lblDicaSlider = Instance.new("TextLabel")
-lblDicaSlider.Size = UDim2.new(0, colLargura, 0, 14)
-lblDicaSlider.Position = UDim2.new(0, colDireitaX, 0, 190)
+lblDicaSlider.Size = UDim2.new(1, 0, 0, 14)
+lblDicaSlider.Position = UDim2.new(0, 0, 0, 18)
 lblDicaSlider.BackgroundTransparency = 1
 lblDicaSlider.ZIndex = 62
 lblDicaSlider.TextXAlignment = Enum.TextXAlignment.Left
-lblDicaSlider.Text = "Menos = travado | Mais = ligeiro"
+lblDicaSlider.Text = "Menos = travado  |  Mais = ligeiro"
 lblDicaSlider.TextColor3 = Color3.fromRGB(155, 138, 190)
 lblDicaSlider.Font = Enum.Font.GothamMedium
-lblDicaSlider.TextSize = 9
-lblDicaSlider.Parent = painel
+lblDicaSlider.TextSize = 10
+lblDicaSlider.Parent = boxSlider
 
 local sliderTrilha = Instance.new("Frame")
 sliderTrilha.Name = "SliderTrilha"
-sliderTrilha.Size = UDim2.new(0, colLargura, 0, 14)
-sliderTrilha.Position = UDim2.new(0, colDireitaX, 0, 209)
+sliderTrilha.Size = UDim2.new(1, 0, 0, 14)
+sliderTrilha.Position = UDim2.new(0, 0, 0, 35)
 sliderTrilha.BackgroundColor3 = Color3.fromRGB(42, 30, 68)
 sliderTrilha.BorderSizePixel = 0
 sliderTrilha.ZIndex = 62
 sliderTrilha.Active = true
-sliderTrilha.Parent = painel
-
-local trilhaCorner = Instance.new("UICorner")
-trilhaCorner.CornerRadius = UDim.new(1, 0)
-trilhaCorner.Parent = sliderTrilha
+sliderTrilha.Parent = boxSlider
+Instance.new("UICorner", sliderTrilha).CornerRadius = UDim.new(1, 0)
 
 local sliderPreenchido = Instance.new("Frame")
 sliderPreenchido.Size = UDim2.new(sensibilidadeGiro, 0, 1, 0)
@@ -1173,10 +1012,7 @@ sliderPreenchido.BackgroundColor3 = Color3.fromRGB(145, 65, 255)
 sliderPreenchido.BorderSizePixel = 0
 sliderPreenchido.ZIndex = 63
 sliderPreenchido.Parent = sliderTrilha
-
-local preenchidoCorner = Instance.new("UICorner")
-preenchidoCorner.CornerRadius = UDim.new(1, 0)
-preenchidoCorner.Parent = sliderPreenchido
+Instance.new("UICorner", sliderPreenchido).CornerRadius = UDim.new(1, 0)
 
 local sliderKnob = Instance.new("TextButton")
 sliderKnob.Size = UDim2.new(0, 20, 0, 20)
@@ -1186,10 +1022,7 @@ sliderKnob.ZIndex = 64
 sliderKnob.Text = ""
 sliderKnob.AutoButtonColor = false
 sliderKnob.Parent = sliderTrilha
-
-local knobCorner = Instance.new("UICorner")
-knobCorner.CornerRadius = UDim.new(1, 0)
-knobCorner.Parent = sliderKnob
+Instance.new("UICorner", sliderKnob).CornerRadius = UDim.new(1, 0)
 
 local knobStroke = Instance.new("UIStroke")
 knobStroke.Color = Color3.fromRGB(155, 75, 255)
@@ -1197,43 +1030,28 @@ knobStroke.Thickness = 2
 knobStroke.Parent = sliderKnob
 
 local lblStatusGiro = Instance.new("TextLabel")
-lblStatusGiro.Size = UDim2.new(0, colLargura, 0, 16)
-lblStatusGiro.Position = UDim2.new(0, colDireitaX, 0, 228)
+lblStatusGiro.Size = UDim2.new(1, 0, 0, 16)
+lblStatusGiro.Position = UDim2.new(0, 0, 0, 52)
 lblStatusGiro.BackgroundTransparency = 1
 lblStatusGiro.ZIndex = 62
 lblStatusGiro.Text = "Modo: Ligeiro / Quebrão"
 lblStatusGiro.TextColor3 = Color3.fromRGB(120, 240, 170)
 lblStatusGiro.Font = Enum.Font.GothamBold
-lblStatusGiro.TextSize = 9
-lblStatusGiro.Parent = painel
+lblStatusGiro.TextSize = 10
+lblStatusGiro.Parent = boxSlider
 
 local btnDesligarScript = Instance.new("TextButton")
 btnDesligarScript.Name = "BotaoDesligarScript"
-btnDesligarScript.Size = UDim2.new(0, colLargura, 0, 27)
-btnDesligarScript.Position = UDim2.new(0, colDireitaX, 0, 249)
+btnDesligarScript.Size = UDim2.new(0.92, 0, 0, 28)
+btnDesligarScript.Position = UDim2.new(0.04, 0, 1, -34)
 btnDesligarScript.BackgroundColor3 = Color3.fromRGB(165, 38, 62)
 btnDesligarScript.ZIndex = 62
 btnDesligarScript.Text = "DESLIGAR / SAIR"
 btnDesligarScript.TextColor3 = Color3.fromRGB(255, 255, 255)
 btnDesligarScript.Font = Enum.Font.GothamBlack
-btnDesligarScript.TextSize = 10
+btnDesligarScript.TextSize = 11
 btnDesligarScript.Parent = painel
-
-local desligarCorner = Instance.new("UICorner")
-desligarCorner.CornerRadius = UDim.new(0, 8)
-desligarCorner.Parent = btnDesligarScript
-
-local lblRodapeFiltros = Instance.new("TextLabel")
-lblRodapeFiltros.Size = UDim2.new(1, -24, 0, 20)
-lblRodapeFiltros.Position = UDim2.new(0, 12, 1, -28)
-lblRodapeFiltros.BackgroundTransparency = 1
-lblRodapeFiltros.ZIndex = 62
-lblRodapeFiltros.TextXAlignment = Enum.TextXAlignment.Left
-lblRodapeFiltros.Text = "Régua: nenhum filtro = mede TUDO"
-lblRodapeFiltros.TextColor3 = Color3.fromRGB(165, 150, 205)
-lblRodapeFiltros.Font = Enum.Font.GothamMedium
-lblRodapeFiltros.TextSize = 10
-lblRodapeFiltros.Parent = painel
+Instance.new("UICorner", btnDesligarScript).CornerRadius = UDim.new(0, 8)
 
 -- 3) Botão flutuante de ação (TRAVAR GRAU / DESTRAVAR)
 local btnAcao = Instance.new("TextButton")
@@ -1250,10 +1068,7 @@ btnAcao.Visible = false
 btnAcao.Active = true
 btnAcao.Draggable = true
 btnAcao.Parent = gui
-
-local acaoCorner = Instance.new("UICorner")
-acaoCorner.CornerRadius = UDim.new(0, 10)
-acaoCorner.Parent = btnAcao
+Instance.new("UICorner", btnAcao).CornerRadius = UDim.new(0, 10)
 
 local acaoStroke = Instance.new("UIStroke")
 acaoStroke.Color = Color3.fromRGB(205, 165, 255)
@@ -1275,10 +1090,7 @@ btnControleAcao.Visible = false
 btnControleAcao.Active = true
 btnControleAcao.Draggable = true
 btnControleAcao.Parent = gui
-
-local ctrlAcaoCorner = Instance.new("UICorner")
-ctrlAcaoCorner.CornerRadius = UDim.new(0, 10)
-ctrlAcaoCorner.Parent = btnControleAcao
+Instance.new("UICorner", btnControleAcao).CornerRadius = UDim.new(0, 10)
 
 local ctrlAcaoStroke = Instance.new("UIStroke")
 ctrlAcaoStroke.Color = Color3.fromRGB(205, 165, 255)
@@ -1300,10 +1112,7 @@ btnRLAcao.Visible = false
 btnRLAcao.Active = true
 btnRLAcao.Draggable = true
 btnRLAcao.Parent = gui
-
-local rlAcaoCorner = Instance.new("UICorner")
-rlAcaoCorner.CornerRadius = UDim.new(0, 10)
-rlAcaoCorner.Parent = btnRLAcao
+Instance.new("UICorner", btnRLAcao).CornerRadius = UDim.new(0, 10)
 
 local rlAcaoStroke = Instance.new("UIStroke")
 rlAcaoStroke.Color = Color3.fromRGB(205, 165, 255)
@@ -1325,10 +1134,7 @@ btnVelocidadeAcao.Visible = false
 btnVelocidadeAcao.Active = true
 btnVelocidadeAcao.Draggable = true
 btnVelocidadeAcao.Parent = gui
-
-local velAcaoCorner = Instance.new("UICorner")
-velAcaoCorner.CornerRadius = UDim.new(0, 10)
-velAcaoCorner.Parent = btnVelocidadeAcao
+Instance.new("UICorner", btnVelocidadeAcao).CornerRadius = UDim.new(0, 10)
 
 local velAcaoStroke = Instance.new("UIStroke")
 velAcaoStroke.Color = Color3.fromRGB(205, 165, 255)
@@ -1348,10 +1154,7 @@ caixaDinheiro.Visible = false
 caixaDinheiro.Active = true
 caixaDinheiro.Draggable = true
 caixaDinheiro.Parent = gui
-
-local dinheiroCorner = Instance.new("UICorner")
-dinheiroCorner.CornerRadius = UDim.new(0, 10)
-dinheiroCorner.Parent = caixaDinheiro
+Instance.new("UICorner", caixaDinheiro).CornerRadius = UDim.new(0, 10)
 
 local dinheiroStroke = Instance.new("UIStroke")
 dinheiroStroke.Color = Color3.fromRGB(65, 215, 125)
@@ -1468,43 +1271,20 @@ local function atualizarEstadoBotaoVelocidade()
 	end
 end
 
-local function atualizarVisualFiltrosRegua()
-	btnReguaSensor.Text = sensorProximidadeAtivo and "RÉGUA / SENSOR: ON" or "RÉGUA / SENSOR: OFF"
-	btnReguaSensor.BackgroundColor3 = sensorProximidadeAtivo and Color3.fromRGB(35, 165, 90) or Color3.fromRGB(70, 42, 130)
-
-	btnFiltroCarros.Text = filtrosRegua.carrosMapa and "CARROS DO MAPA: ON" or "CARROS DO MAPA: OFF"
-	btnFiltroCarros.BackgroundColor3 = filtrosRegua.carrosMapa and Color3.fromRGB(115, 45, 235) or Color3.fromRGB(36, 26, 62)
-
-	btnFiltroCalcamento.Text = filtrosRegua.calcamento and "CALÇAMENTO / GUIA: ON" or "CALÇAMENTO / GUIA: OFF"
-	btnFiltroCalcamento.BackgroundColor3 = filtrosRegua.calcamento and Color3.fromRGB(115, 45, 235) or Color3.fromRGB(36, 26, 62)
-
-	btnFiltroPessoas.Text = filtrosRegua.pessoas and "PESSOAS: ON" or "PESSOAS: OFF"
-	btnFiltroPessoas.BackgroundColor3 = filtrosRegua.pessoas and Color3.fromRGB(115, 45, 235) or Color3.fromRGB(36, 26, 62)
-
-	local ativos = {}
-	if filtrosRegua.carrosMapa then table.insert(ativos, "Carros") end
-	if filtrosRegua.calcamento then table.insert(ativos, "Calçamento") end
-	if filtrosRegua.pessoas then table.insert(ativos, "Pessoas") end
-
-	if #ativos == 0 then
-		lblRodapeFiltros.Text = "Régua: nenhum filtro = mede TUDO"
-	else
-		lblRodapeFiltros.Text = "Régua filtrando: " .. table.concat(ativos, " + ")
-	end
+local function pintarToggle(btn, label, ativo, corOff)
+	btn.Text = label .. (ativo and ": ON" or ": OFF")
+	btn.BackgroundColor3 = ativo and Color3.fromRGB(35, 165, 90) or corOff
 end
 
 local function sincronizarVisualPainel()
-	btnAtivarBotao.Text = botaoAtivado and "ATIVAR BOTÃO: ON" or "ATIVAR BOTÃO: OFF"
-	btnAtivarBotao.BackgroundColor3 = botaoAtivado and Color3.fromRGB(35, 165, 90) or Color3.fromRGB(115, 45, 235)
+	for nome, b in pairs(botoesPerfil) do
+		b.BackgroundColor3 = (perfilAtivo == nome) and Color3.fromRGB(115, 45, 235) or Color3.fromRGB(42, 30, 68)
+	end
 
-	btnAtivarControle.Text = botaoControleAtivado and "BOTÃO CONTROLE: ON" or "BOTÃO CONTROLE: OFF"
-	btnAtivarControle.BackgroundColor3 = botaoControleAtivado and Color3.fromRGB(35, 165, 90) or Color3.fromRGB(105, 42, 215)
-
-	btnAtivarRL.Text = botaoRLAtivado and "BOTÃO RL: ON" or "BOTÃO RL: OFF"
-	btnAtivarRL.BackgroundColor3 = botaoRLAtivado and Color3.fromRGB(35, 165, 90) or Color3.fromRGB(100, 40, 205)
-
-	btnAtivarVelocidade.Text = botaoVelocidadeAtivado and "BOTÃO VELOCIDADE: ON" or "BOTÃO VELOCIDADE: OFF"
-	btnAtivarVelocidade.BackgroundColor3 = botaoVelocidadeAtivado and Color3.fromRGB(35, 165, 90) or Color3.fromRGB(95, 40, 195)
+	pintarToggle(btnAtivarBotao, "ATIVAR BOTÃO", botaoAtivado, Color3.fromRGB(115, 45, 235))
+	pintarToggle(btnAtivarControle, "BOTÃO CONTROLE", botaoControleAtivado, Color3.fromRGB(105, 42, 215))
+	pintarToggle(btnAtivarRL, "BOTÃO RL", botaoRLAtivado, Color3.fromRGB(100, 40, 205))
+	pintarToggle(btnAtivarVelocidade, "BOTÃO VELOCIDADE", botaoVelocidadeAtivado, Color3.fromRGB(95, 40, 195))
 
 	btnFixarBotao.Text = botaoFixado and "FIXAR BOTÃO: SIM" or "FIXAR BOTÃO: NÃO"
 	btnFixarBotao.BackgroundColor3 = botaoFixado and Color3.fromRGB(35, 165, 90) or Color3.fromRGB(45, 34, 70)
@@ -1514,25 +1294,34 @@ local function sincronizarVisualPainel()
 	btnRLAcao.Draggable = arrastavel
 	btnVelocidadeAcao.Draggable = arrastavel
 
-	btnTravarCamera.Text = cameraTravada and "TRAVAR CÂMERA: ON" or "TRAVAR CÂMERA: OFF"
-	btnTravarCamera.BackgroundColor3 = cameraTravada and Color3.fromRGB(35, 165, 90) or Color3.fromRGB(65, 35, 120)
+	pintarToggle(btnPontoEquilibrio, "PONTO EQUILÍBRIO", pontoEquilibrioAtivo, Color3.fromRGB(45, 34, 70))
+	pintarToggle(btnCorteSuave, "CORTE SUAVE", corteSuaveAtivo, Color3.fromRGB(45, 34, 70))
+	pintarToggle(btnGarupaEstavel, "GARUPA ESTÁVEL", garupaEstavelAtivo, Color3.fromRGB(45, 34, 70))
+
+	pintarToggle(btnFiltroCarros, "FILTRO CARROS", filtroCarrosAtivo, Color3.fromRGB(45, 34, 70))
+	pintarToggle(btnFiltroGuias, "FILTRO GUIAS", filtroGuiasAtivo, Color3.fromRGB(45, 34, 70))
+	pintarToggle(btnFiltroPessoas, "FILTRO PESSOAS", filtroPessoasAtivo, Color3.fromRGB(45, 34, 70))
+	pintarToggle(btnBordaAlerta, "BORDA ALERTA", bordaAlertaAtiva, Color3.fromRGB(45, 34, 70))
+	pintarToggle(btnDistanciaDinamica, "DISTÂNCIA DINÂMICA", distanciaDinamicaAtiva, Color3.fromRGB(45, 34, 70))
+
+	pintarToggle(btnTravarCamera, "TRAVAR CÂMERA", cameraTravada, Color3.fromRGB(65, 35, 120))
+	pintarToggle(btnFovGrau, "FOV GRAU", fovGrauAtivo, Color3.fromRGB(45, 34, 70))
+	pintarToggle(btnAntiTremor, "ANTI-TREMOR", antiTremorAtivo, Color3.fromRGB(45, 34, 70))
 
 	btnFisicaPlayers.Text = semFisicaPlayers and "FÍSICA PLAYERS: OFF" or "FÍSICA PLAYERS: ON"
 	btnFisicaPlayers.BackgroundColor3 = semFisicaPlayers and Color3.fromRGB(35, 165, 90) or Color3.fromRGB(58, 38, 105)
 
-	btnMostrarDinheiro.Text = mostrarDinheiro and "MOSTRAR DINHEIRO: ON" or "MOSTRAR DINHEIRO: OFF"
-	btnMostrarDinheiro.BackgroundColor3 = mostrarDinheiro and Color3.fromRGB(35, 165, 90) or Color3.fromRGB(50, 42, 75)
+	pintarToggle(btnMostrarDinheiro, "MOSTRAR DINHEIRO", mostrarDinheiro, Color3.fromRGB(50, 42, 75))
 	caixaDinheiro.Visible = mostrarDinheiro
 
 	if anguloManualDeg then
 		inputGrau.Text = tostring(math.floor(anguloManualDeg + 0.5))
-		lblGrauManual.Text = "GRAU: " .. math.floor(anguloManualDeg + 0.5) .. "°"
+		lblGrauManual.Text = "GRAU MANUAL: " .. math.floor(anguloManualDeg + 0.5) .. "°"
 	else
 		inputGrau.Text = ""
-		lblGrauManual.Text = "GRAU (AUTO):"
+		lblGrauManual.Text = "GRAU MANUAL (AUTO):"
 	end
 
-	atualizarVisualFiltrosRegua()
 	atualizarEstadoBotaoAcao()
 	atualizarEstadoBotaoControle()
 	atualizarEstadoBotaoRL()
@@ -1560,6 +1349,7 @@ end
 local function capturarEstadoAtual(nome)
 	return {
 		nome = nome,
+		perfilAtivo = perfilAtivo,
 		botaoAtivado = botaoAtivado,
 		botaoControleAtivado = botaoControleAtivado,
 		controleGrauAtivo = controleGrauAtivo,
@@ -1573,14 +1363,18 @@ local function capturarEstadoAtual(nome)
 		botaoVelocidadeAtivado = botaoVelocidadeAtivado,
 		velocidadeTravada = velocidadeTravada,
 		limiteVelocidadeStuds = limiteVelocidadeStuds,
+		pontoEquilibrioAtivo = pontoEquilibrioAtivo,
+		corteSuaveAtivo = corteSuaveAtivo,
+		garupaEstavelAtivo = garupaEstavelAtivo,
+		filtroCarrosAtivo = filtroCarrosAtivo,
+		filtroGuiasAtivo = filtroGuiasAtivo,
+		filtroPessoasAtivo = filtroPessoasAtivo,
+		bordaAlertaAtiva = bordaAlertaAtiva,
+		distanciaDinamicaAtiva = distanciaDinamicaAtiva,
+		fovGrauAtivo = fovGrauAtivo,
+		antiTremorAtivo = antiTremorAtivo,
 		semFisicaPlayers = semFisicaPlayers,
 		mostrarDinheiro = mostrarDinheiro,
-		sensorProximidadeAtivo = sensorProximidadeAtivo,
-		filtrosRegua = {
-			carrosMapa = filtrosRegua.carrosMapa,
-			calcamento = filtrosRegua.calcamento,
-			pessoas = filtrosRegua.pessoas,
-		},
 		sensibilidadeGiro = sensibilidadeGiro,
 		cameraTravada = cameraTravada,
 		posicoes = {
@@ -1598,6 +1392,7 @@ end
 local function aplicarEstadoSalvo(cfg)
 	if not cfg then return end
 
+	perfilAtivo = PERFIS_GRAU[cfg.perfilAtivo] and cfg.perfilAtivo or "Rua"
 	botaoAtivado = cfg.botaoAtivado == true
 	botaoControleAtivado = cfg.botaoControleAtivado == true
 	controleGrauAtivo = cfg.controleGrauAtivo == true
@@ -1613,22 +1408,28 @@ local function aplicarEstadoSalvo(cfg)
 	velocidadeTravada = cfg.velocidadeTravada == true
 	limiteVelocidadeStuds = tonumber(cfg.limiteVelocidadeStuds)
 
+	pontoEquilibrioAtivo = cfg.pontoEquilibrioAtivo ~= false
+	corteSuaveAtivo = cfg.corteSuaveAtivo ~= false
+	garupaEstavelAtivo = cfg.garupaEstavelAtivo ~= false
+
+	filtroCarrosAtivo = cfg.filtroCarrosAtivo == true
+	filtroGuiasAtivo = cfg.filtroGuiasAtivo == true
+	filtroPessoasAtivo = cfg.filtroPessoasAtivo == true
+	bordaAlertaAtiva = cfg.bordaAlertaAtiva ~= false
+	distanciaDinamicaAtiva = cfg.distanciaDinamicaAtiva ~= false
+
+	fovGrauAtivo = cfg.fovGrauAtivo ~= false
+	antiTremorAtivo = cfg.antiTremorAtivo ~= false
+
 	semFisicaPlayers = cfg.semFisicaPlayers == true
 	aplicarFisicaPlayers(semFisicaPlayers)
 
 	mostrarDinheiro = cfg.mostrarDinheiro == true
-	sensorProximidadeAtivo = cfg.sensorProximidadeAtivo == true
-	if type(cfg.filtrosRegua) == "table" then
-		filtrosRegua.carrosMapa = cfg.filtrosRegua.carrosMapa == true
-		filtrosRegua.calcamento = cfg.filtrosRegua.calcamento == true
-		filtrosRegua.pessoas = cfg.filtrosRegua.pessoas == true
-	end
-
 	sensibilidadeGiro = math.clamp(tonumber(cfg.sensibilidadeGiro) or 0.55, 0, 1)
 
 	if type(cfg.posicoes) == "table" then
 		bolinha.Position = desserializarUDim2(cfg.posicoes.bolinha, UDim2.new(0.06, 0, 0.56, 0))
-		painel.Position = desserializarUDim2(cfg.posicoes.painel, UDim2.new(0.5, -198, 0.5, -168))
+		painel.Position = desserializarUDim2(cfg.posicoes.painel, UDim2.new(0.5, -132, 0.5, -234))
 		btnAcao.Position = desserializarUDim2(cfg.posicoes.btnAcao, UDim2.new(0.75, 0, 0.14, 0))
 		btnControleAcao.Position = desserializarUDim2(cfg.posicoes.btnControleAcao, UDim2.new(0.75, 0, 0.22, 0))
 		btnRLAcao.Position = desserializarUDim2(cfg.posicoes.btnRLAcao, UDim2.new(0.75, 0, 0.30, 0))
@@ -1665,10 +1466,7 @@ local function renderizarListaConfigs()
 		itemBtn.Font = Enum.Font.GothamBold
 		itemBtn.TextSize = 10
 		itemBtn.Parent = listaConfigs
-
-		local itemCorner = Instance.new("UICorner")
-		itemCorner.CornerRadius = UDim.new(0, 6)
-		itemCorner.Parent = itemBtn
+		Instance.new("UICorner", itemBtn).CornerRadius = UDim.new(0, 6)
 
 		registrarConexao(itemBtn.MouseButton1Click:Connect(function()
 			configSelecionadaIndex = idx
@@ -1690,14 +1488,14 @@ local function aplicarGrauManualTexto()
 		limiteAnguloGrau = math.rad(num)
 		grauTravado = true
 		inputGrau.Text = tostring(math.floor(num + 0.5))
-		lblGrauManual.Text = "GRAU: " .. math.floor(num + 0.5) .. "°"
+		lblGrauManual.Text = "GRAU MANUAL: " .. math.floor(num + 0.5) .. "°"
 	else
 		anguloManualDeg = nil
 		usarModoManual = false
 		limiteAnguloGrau = nil
 		grauTravado = false
 		inputGrau.Text = ""
-		lblGrauManual.Text = "GRAU (AUTO):"
+		lblGrauManual.Text = "GRAU MANUAL (AUTO):"
 	end
 	atualizarEstadoBotaoAcao()
 end
@@ -1825,9 +1623,22 @@ registrarConexao(btnApagarConfig.MouseButton1Click:Connect(function()
 	renderizarListaConfigs()
 end))
 
+for nomePerfil, b in pairs(botoesPerfil) do
+	registrarConexao(b.MouseButton1Click:Connect(function()
+		perfilAtivo = nomePerfil
+		local p = PERFIS_GRAU[nomePerfil]
+		if p then
+			anguloManualDeg = p.angulo
+			usarModoManual = true
+			limiteAnguloGrau = math.rad(p.angulo)
+		end
+		sincronizarVisualPainel()
+	end))
+end
+
 atualizarVisualSlider()
 renderizarListaConfigs()
-atualizarVisualFiltrosRegua()
+sincronizarVisualPainel()
 
 registrarConexao(bolinha.MouseButton1Click:Connect(function()
 	painelAberto = not painelAberto
@@ -1887,6 +1698,50 @@ registrarConexao(btnFixarBotao.MouseButton1Click:Connect(function()
 	sincronizarVisualPainel()
 end))
 
+registrarConexao(btnPontoEquilibrio.MouseButton1Click:Connect(function()
+	pontoEquilibrioAtivo = not pontoEquilibrioAtivo
+	sincronizarVisualPainel()
+end))
+
+registrarConexao(btnCorteSuave.MouseButton1Click:Connect(function()
+	corteSuaveAtivo = not corteSuaveAtivo
+	sincronizarVisualPainel()
+end))
+
+registrarConexao(btnGarupaEstavel.MouseButton1Click:Connect(function()
+	garupaEstavelAtivo = not garupaEstavelAtivo
+	sincronizarVisualPainel()
+end))
+
+registrarConexao(btnFiltroCarros.MouseButton1Click:Connect(function()
+	filtroCarrosAtivo = not filtroCarrosAtivo
+	sincronizarVisualPainel()
+end))
+
+registrarConexao(btnFiltroGuias.MouseButton1Click:Connect(function()
+	filtroGuiasAtivo = not filtroGuiasAtivo
+	sincronizarVisualPainel()
+end))
+
+registrarConexao(btnFiltroPessoas.MouseButton1Click:Connect(function()
+	filtroPessoasAtivo = not filtroPessoasAtivo
+	sincronizarVisualPainel()
+end))
+
+registrarConexao(btnBordaAlerta.MouseButton1Click:Connect(function()
+	bordaAlertaAtiva = not bordaAlertaAtiva
+	if not bordaAlertaAtiva then
+		bolinhaStroke.Color = Color3.fromRGB(155, 75, 255)
+		painelStroke.Color = Color3.fromRGB(145, 65, 255)
+	end
+	sincronizarVisualPainel()
+end))
+
+registrarConexao(btnDistanciaDinamica.MouseButton1Click:Connect(function()
+	distanciaDinamicaAtiva = not distanciaDinamicaAtiva
+	sincronizarVisualPainel()
+end))
+
 registrarConexao(btnTravarCamera.MouseButton1Click:Connect(function()
 	if not cameraTravada then
 		if ativarCameraTravada() then
@@ -1895,6 +1750,20 @@ registrarConexao(btnTravarCamera.MouseButton1Click:Connect(function()
 	else
 		desativarCameraTravada()
 	end
+	sincronizarVisualPainel()
+end))
+
+registrarConexao(btnFovGrau.MouseButton1Click:Connect(function()
+	fovGrauAtivo = not fovGrauAtivo
+	if not fovGrauAtivo and workspace.CurrentCamera and not cameraTravada then
+		workspace.CurrentCamera.FieldOfView = fovOriginal
+	end
+	sincronizarVisualPainel()
+end))
+
+registrarConexao(btnAntiTremor.MouseButton1Click:Connect(function()
+	antiTremorAtivo = not antiTremorAtivo
+	ultimoCFrameCamera = nil
 	sincronizarVisualPainel()
 end))
 
@@ -1907,29 +1776,6 @@ end))
 registrarConexao(btnMostrarDinheiro.MouseButton1Click:Connect(function()
 	mostrarDinheiro = not mostrarDinheiro
 	sincronizarVisualPainel()
-end))
-
-registrarConexao(btnReguaSensor.MouseButton1Click:Connect(function()
-	sensorProximidadeAtivo = not sensorProximidadeAtivo
-	if not sensorProximidadeAtivo then
-		esconderSensorChao()
-	end
-	atualizarVisualFiltrosRegua()
-end))
-
-registrarConexao(btnFiltroCarros.MouseButton1Click:Connect(function()
-	filtrosRegua.carrosMapa = not filtrosRegua.carrosMapa
-	atualizarVisualFiltrosRegua()
-end))
-
-registrarConexao(btnFiltroCalcamento.MouseButton1Click:Connect(function()
-	filtrosRegua.calcamento = not filtrosRegua.calcamento
-	atualizarVisualFiltrosRegua()
-end))
-
-registrarConexao(btnFiltroPessoas.MouseButton1Click:Connect(function()
-	filtrosRegua.pessoas = not filtrosRegua.pessoas
-	atualizarVisualFiltrosRegua()
 end))
 
 registrarConexao(btnAcao.MouseButton1Click:Connect(function()
@@ -2009,6 +1855,13 @@ registrarConexao(RunService.Stepped:Connect(function()
 	atualizarEstadoBotaoControle()
 	atualizarEstadoBotaoRL()
 	atualizarEstadoBotaoVelocidade()
+	local temPerigoSensor = atualizarSensorProximidadeChao()
+
+	if bordaAlertaAtiva then
+		local corAlerta = temPerigoSensor and Color3.fromRGB(255, 75, 75) or Color3.fromRGB(155, 75, 255)
+		bolinhaStroke.Color = corAlerta
+		painelStroke.Color = temPerigoSensor and Color3.fromRGB(235, 65, 65) or Color3.fromRGB(145, 65, 255)
+	end
 
 	if semFisicaPlayers then
 		aplicarFisicaPlayers(true)
@@ -2017,6 +1870,7 @@ registrarConexao(RunService.Stepped:Connect(function()
 	local seat = getAssentoMoto()
 	if not seat or seat.Anchored then return end
 
+	local perfil = PERFIS_GRAU[perfilAtivo] or PERFIS_GRAU.Rua
 	local localAngVel = seat.CFrame:VectorToObjectSpace(seat.AssemblyAngularVelocity)
 	local novoX = localAngVel.X
 	local novoY = localAngVel.Y
@@ -2057,6 +1911,12 @@ registrarConexao(RunService.Stepped:Connect(function()
 		modificouAngular = true
 	end
 
+	-- Garupa estável (compensação leve de rolagem lateral quando montado)
+	if garupaEstavelAtivo then
+		novoZ = novoZ * 0.92
+		modificouAngular = true
+	end
+
 	if grauTravado and limiteAnguloGrau then
 		local anguloAtual = getAnguloEmpinada(seat)
 		local empinandoParaLimite = (anguloAtual >= limiteAnguloGrau and novoX > 0)
@@ -2065,8 +1925,18 @@ registrarConexao(RunService.Stepped:Connect(function()
 		if empinandoParaLimite then
 			local excesso = math.abs(anguloAtual) - limiteAnguloGrau
 			local sinalX = (novoX > 0) and 1 or -1
-			novoX = excesso > math.rad(1.5) and (-sinalX * math.min(excesso * 10, 3.0)) or 0
+			if corteSuaveAtivo then
+				novoX = excesso > math.rad(1.5) and (-sinalX * math.min(excesso * 8.5, 2.4)) or (novoX * 0.35)
+			else
+				novoX = excesso > math.rad(1.5) and (-sinalX * math.min(excesso * 10, 3.0)) or 0
+			end
 			modificouAngular = true
+		elseif pontoEquilibrioAtivo and math.abs(anguloAtual) > math.rad(12) then
+			local diffAlvo = limiteAnguloGrau - math.abs(anguloAtual)
+			if math.abs(diffAlvo) < math.rad(12) then
+				novoX = novoX + math.clamp(diffAlvo * 1.4, -0.35, 0.35)
+				modificouAngular = true
+			end
 		end
 	end
 
@@ -2085,5 +1955,24 @@ registrarConexao(RunService.Stepped:Connect(function()
 			local novaVelHoriz = velHoriz.Unit * limiteVelocidadeStuds
 			seat.AssemblyLinearVelocity = Vector3.new(novaVelHoriz.X, velAtual.Y, novaVelHoriz.Z)
 		end
+	end
+
+	-- Câmera: FOV reativo ao grau (sem mexer em textura do chão) + anti-tremor leve
+	local cam = workspace.CurrentCamera
+	if cam and not cameraTravada then
+		if fovGrauAtivo then
+			local angGrau = math.deg(math.abs(getAnguloEmpinada(seat)))
+			local fator = math.clamp((angGrau - 10) / math.max(perfil.angulo, 1), 0, 1)
+			local alvoFov = fovOriginal + (perfil.fovBoost * fator)
+			cam.FieldOfView = cam.FieldOfView + (alvoFov - cam.FieldOfView) * 0.14
+		end
+
+		if antiTremorAtivo and ultimoCFrameCamera then
+			local diffPos = (cam.CFrame.Position - ultimoCFrameCamera.Position).Magnitude
+			if diffPos > 0.04 and diffPos < 1.2 then
+				cam.CFrame = ultimoCFrameCamera:Lerp(cam.CFrame, 0.82)
+			end
+		end
+		ultimoCFrameCamera = cam.CFrame
 	end
 end))
